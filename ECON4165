@@ -1,0 +1,235 @@
+rm(list = ls())
+
+# Pakker
+library(PxWebApiData)
+library(tidyverse)
+library(zoo)
+library(httr)
+library(tempdisagg)
+library(xts)
+library(urca)
+library(vars)
+library(tseries)
+
+# 1. LØNN — SSB tabell 09174
+lonn_raw <- ApiData(
+  "https://data.ssb.no/api/v0/no/table/09174",
+  Tid = TRUE,
+  ContentsCode = "LKostnader"
+)
+
+lonn_aar <- lonn_raw[[1]] %>%
+  dplyr::select(3, 4) %>%
+  rename(aar = 1, lonn = 2) %>%
+  filter(aar >= "2009" & aar <= "2025") %>%
+  mutate(lonn = as.numeric(lonn)) %>%
+  drop_na()
+
+lonn_ts <- ts(lonn_aar$lonn, start = 2009, frequency = 1)
+lonn_model <- td(lonn_ts ~ 1, to = "quarterly", method = "denton-cholette")
+lonn_pred <- predict(lonn_model)
+
+lonn_q <- data.frame(
+  kvartal = as.yearqtr(seq(as.Date("2009-01-01"),
+                           as.Date("2025-10-01"),
+                           by = "quarter")),
+  lonn = as.numeric(lonn_pred)
+)
+
+head(lonn_q)
+tail(lonn_q)
+
+# 2. KPI — SSB tabell 03013
+kpi_raw <- ApiData(
+  "https://data.ssb.no/api/v0/no/table/03013",
+  Tid = TRUE,
+  Konsumgrp = "TOTAL",
+  ContentsCode = "Tolvmanedersendring"
+)
+
+kpi_q <- kpi_raw[[1]] %>%
+  rename(maaned = 3, kpi = 4) %>%
+  filter(maaned >= "2009M01" & maaned <= "2025M12") %>%
+  mutate(kpi = as.numeric(kpi)) %>%
+  drop_na() %>%
+  { aggregate(zoo(.$kpi, as.yearmon(.$maaned, "%YM%m")),
+              as.yearqtr, mean) } %>%
+  fortify.zoo() %>%
+  rename(kvartal = Index, kpi = 2)
+
+head(kpi_q)
+
+# 3. ARBEIDSLEDIGHET — SSB tabell 05110
+Sys.setlocale("LC_ALL", "Norwegian")
+
+ledighet_raw2 <- ApiData(
+  "https://data.ssb.no/api/v0/no/table/05110",
+  Tid = TRUE,
+  ContentsCode = "Prosent",
+  ArbStyrkStatus = "2",
+  Kjonn = "0",
+  Alder = "20-66"
+)
+
+ledighet <- ledighet_raw2[[1]] %>%
+  dplyr::select(5, 6) %>%
+  rename(kvartal = 1, ledighet = 2) %>%
+  filter(kvartal >= "2009K1" & kvartal <= "2025K4") %>%
+  mutate(kvartal = as.yearqtr(kvartal, "%YK%q")) %>%
+  drop_na()
+
+head(ledighet)
+
+# 4. RENTE — Norges Bank
+rente_raw <- read_csv2(
+  "https://data.norges-bank.no/api/data/IR/M.KPRA.SD.?format=csv&startPeriod=2009-01-01&endPeriod=2025-12-01&locale=no&bom=include"
+)
+
+rente_q <- rente_raw %>%
+  dplyr::select(TIME_PERIOD, OBS_VALUE) %>%
+  rename(maaned = TIME_PERIOD, rente = OBS_VALUE) %>%
+  mutate(rente = as.numeric(rente)) %>%
+  drop_na() %>%
+  { aggregate(zoo(.$rente, as.yearmon(.$maaned, "%Y-%m")),
+              as.yearqtr, mean) } %>%
+  fortify.zoo() %>%
+  rename(kvartal = Index, rente = 2)
+
+head(rente_q)
+
+# 5. MERGE
+mydata <- lonn_q %>%
+  left_join(kpi_q, by = "kvartal") %>%
+  left_join(ledighet, by = "kvartal") %>%
+  left_join(rente_q, by = "kvartal") %>%
+  drop_na()
+
+head(mydata)
+nrow(mydata)
+
+# 6. FIGURER
+par(mfrow = c(2, 2))
+plot(mydata$kvartal, mydata$lonn, type = "l",
+     main = "Compensation of Employees",
+     xlab = "Quarter", ylab = "Mill. NOK")
+plot(mydata$kvartal, mydata$kpi, type = "l",
+     main = "Consumer Price Inflation (CPI)",
+     xlab = "Quarter", ylab = "Percent")
+plot(mydata$kvartal, mydata$ledighet, type = "l",
+     main = "Unemployment Rate",
+     xlab = "Quarter", ylab = "Percent")
+plot(mydata$kvartal, mydata$rente, type = "l",
+     main = "Policy Rate",
+     xlab = "Quarter", ylab = "Percent")
+
+summary(mydata[, c("lonn", "kpi", "ledighet", "rente")])
+
+# 7. XTS OBJECT
+date <- seq(as.Date("2009-01-01"),
+            length.out = nrow(mydata),
+            by = "quarter")
+
+y <- xts(mydata[, c("lonn", "kpi", "ledighet", "rente")],
+         order.by = date)
+
+# 8. ADF TESTS
+summary(ur.df(y$lonn, type = "trend", lags = 4))
+summary(ur.df(y$kpi, type = "drift", lags = 4))
+summary(ur.df(y$ledighet, type = "drift", lags = 4))
+summary(ur.df(y$rente, type = "drift", lags = 4))
+
+summary(ur.df(na.omit(diff(y$lonn)), type = "drift", lags = 4))
+summary(ur.df(na.omit(diff(y$kpi)), type = "drift", lags = 4))
+summary(ur.df(na.omit(diff(y$rente)), type = "drift", lags = 4))
+summary(ur.df(na.omit(diff(diff(y$rente))), type = "none", lags = 4))
+
+# 9. LOG TRANSFORMATION
+y_std <- y
+y_std$lonn <- log(y$lonn)
+
+y_I1_std <- cbind(y_std$lonn, y_std$kpi,
+                  y_std$rente, y_std$ledighet)
+
+# 10. JOHANSEN TEST
+jo_std <- ca.jo(y_I1_std, type = "trace",
+                ecdet = "const", K = 4)
+summary(jo_std)
+
+# 11. VECM
+vecm_std <- cajorls(jo_std, r = 2)
+summary(vecm_std$rlm)
+
+# 12. DIAGNOSTICS
+var_std <- vec2var(jo_std, r = 2)
+serial.test(var_std)
+
+jo_std5 <- ca.jo(y_I1_std, type = "trace",
+                 ecdet = "const", K = 5)
+
+var_std5 <- vec2var(jo_std5, r = 2)
+serial.test(var_std5)
+
+jo_std6 <- ca.jo(y_I1_std, type = "trace",
+                 ecdet = "const", K = 6)
+
+
+
+prd <- predict(var_std, n.ahead = 8, ci = 0.95)
+plot(prd)
+
+prd <- predict(var_std, n.ahead = 8, ci = 0.95)
+
+prd <- predict(var_std, n.ahead = 8, ci = 0.95)
+
+# Better plot
+par(mfrow = c(2, 2))
+plot(prd, names = "lonn")
+plot(prd, names = "kpi")
+plot(prd, names = "rente")
+plot(prd, names = "ledighet")
+
+
+
+# 13. IRF
+irf_lonn <- irf(var_std,
+                impulse = "lonn",
+                response = c("lonn", "kpi", "rente", "ledighet"),
+                n.ahead = 12, ortho = TRUE, boot = TRUE, runs = 500)
+plot(irf_lonn)
+
+irf_kpi <- irf(var_std,
+               impulse = "kpi",
+               response = c("lonn", "kpi", "rente", "ledighet"),
+               n.ahead = 12, ortho = TRUE, boot = TRUE, runs = 500)
+plot(irf_kpi)
+
+irf_rente <- irf(var_std,
+                 impulse = "rente",
+                 response = c("lonn", "kpi", "rente", "ledighet"),
+                 n.ahead = 12, ortho = TRUE, boot = TRUE, runs = 500)
+plot(irf_rente)
+
+irf_led <- irf(var_std,
+               impulse = "ledighet",
+               response = c("lonn", "kpi", "rente", "ledighet"),
+               n.ahead = 12, ortho = TRUE, boot = TRUE, runs = 500)
+plot(irf_led)
+
+
+# 14. GRANGER CAUSALITY
+grangertest(y_std$lonn, y_std$kpi, order = 4)
+grangertest(y_std$kpi, y_std$lonn, order = 4)
+grangertest(y_std$rente, y_std$kpi, order = 4)
+grangertest(y_std$ledighet, y_std$kpi, order = 4)
+
+# 15. FEVD
+fevd(var_std)
+
+# 16. OUT-OF-SAMPLE FORECAST
+prd <- predict(var_std, n.ahead = 8, ci = 0.95)
+plot(prd)
+par(mfrow = c(2, 2))
+plot(prd, names = "lonn")
+plot(prd, names = "kpi")
+plot(prd, names = "rente")
+plot(prd, names = "ledighet")
